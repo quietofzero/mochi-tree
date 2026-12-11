@@ -913,6 +913,14 @@
             </div>
             <span id="musicBoxStateTag" class="mf-tag">OFF</span>
           </button>
+
+          <button id="btnToggleBgm" type="button" class="mf-btn module-switch-btn">
+            <div class="module-switch-copy">
+              <strong>冬日背景音乐</strong>
+              <span>循环播放 Jingle Bell Rock · 首次点击后开始</span>
+            </div>
+            <span id="bgmStateTag" class="mf-tag">OFF</span>
+          </button>
         </div>
       </section>
 
@@ -1619,6 +1627,7 @@ const AppState = {
   crystalDome: false,       // 水晶穹顶开关
   breeze: true,             // 自然微风呼吸开关
   musicBox: false,          // 八音盒旋律开关
+  bgm: true,                // 冬日背景音乐（Jingle Bell Rock）开关
   audioMuted: false,        // 全局音效静音开关
 
   // 围炉聚会与坍缩状态
@@ -1778,6 +1787,12 @@ class AudioSynth {
     this._lastWindTrembleAt = 0;
     this._lastWindLaughAt = 0;
 
+    // 冬日背景音乐（Jingle Bell Rock）循环播放通道
+    this.bgmEnabled = Boolean(AppState.bgm);
+    this.bgmEl = null;
+    this.bgmBus = null;
+    this.bgmSourceNode = null;
+
     this._bindStateEvents();
     this._bindFirstGestureUnlock();
     this._prefetchVoiceAsset();
@@ -1790,10 +1805,15 @@ class AudioSynth {
     Bus.on('state:change', ({ key, value }) => {
       if (key === 'musicBox') {
         this.setMusicBox(Boolean(value));
+      } else if (key === 'bgm') {
+        this.setBgm(Boolean(value));
       } else if (key === 'audioMuted') {
         this._syncMuteGain(Boolean(value));
         if (!value && this.musicBoxEnabled) {
           this.setMusicBox(true);
+        }
+        if (!value && this.bgmEnabled) {
+          this.setBgm(true);
         }
       }
     });
@@ -1978,6 +1998,68 @@ class AudioSynth {
     this._decodeVoiceBufferIfNeeded();
     if (this.musicBoxEnabled && !AppState.audioMuted && !this.musicBoxTimer) {
       this._startMusicBoxScheduler();
+    }
+    if (this.bgmEnabled && !AppState.audioMuted) {
+      this.setBgm(true);
+    }
+  }
+
+  /**
+   * 开启 / 关闭冬日背景音乐（Jingle Bell Rock 循环），音频经主母线统一受静音开关控制
+   * @param {boolean} enabled 是否播放背景音乐
+   */
+  setBgm(enabled) {
+    this.bgmEnabled = Boolean(enabled);
+    const ctx = this._ensureContext();
+    if (!ctx) return;
+
+    // 首次调用时懒创建音频元素与专属增益通道（约 -6dB，垫在音效之下不抢戏）
+    if (!this.bgmEl) {
+      if (typeof window === 'undefined' || typeof Audio === 'undefined') return;
+      const el = new Audio('./assets/audio/bgm-winter.mp3');
+      el.loop = true;
+      el.preload = 'auto';
+      el.crossOrigin = 'anonymous';
+
+      const bus = ctx.createGain();
+      bus.gain.setValueAtTime(0, ctx.currentTime);
+      bus.connect(this.masterGain);
+
+      let sourceNode = null;
+      try {
+        sourceNode = ctx.createMediaElementSource(el);
+        sourceNode.connect(bus);
+      } catch (err) {
+        // 退化为元素直出（此时仍可播放，只是不受主音量渐变控制）
+        sourceNode = null;
+      }
+
+      this.bgmEl = el;
+      this.bgmBus = bus;
+      this.bgmSourceNode = sourceNode;
+    }
+
+    const now = ctx.currentTime;
+    if (this.bgmEnabled) {
+      this.bgmEl.muted = false;
+      const playPromise = this.bgmEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          // 浏览器自动播放策略拦截时静默忽略，等下一次用户交互再试
+        });
+      }
+      if (this.bgmBus) {
+        this.bgmBus.gain.cancelScheduledValues(now);
+        this.bgmBus.gain.setTargetAtTime(0.52, now, 0.35);
+      }
+    } else {
+      if (this.bgmBus) {
+        this.bgmBus.gain.cancelScheduledValues(now);
+        this.bgmBus.gain.setTargetAtTime(0, now, 0.2);
+      }
+      if (this.bgmEl && typeof this.bgmEl.pause === 'function') {
+        this.bgmEl.pause();
+      }
     }
   }
 
@@ -14193,6 +14275,8 @@ class UIController {
       domeStateTag: byId('domeStateTag'),
       btnToggleMusicBox: byId('btnToggleMusicBox'),
       musicBoxStateTag: byId('musicBoxStateTag'),
+      btnToggleBgm: byId('btnToggleBgm'),
+      bgmStateTag: byId('bgmStateTag'),
 
       // 四大暖米纸弹窗
       modalBackdrop: byId('modalBackdrop'),
@@ -15513,6 +15597,20 @@ class UIController {
         en: next ? 'CRYSTAL MUSIC BOX · PLAYING' : 'CRYSTAL MUSIC BOX · PAUSED'
       });
     });
+
+    // 冬日背景音乐开关（Jingle Bell Rock 循环）
+    this.els.btnToggleBgm?.addEventListener('click', () => {
+      this.audio?.unlock?.();
+      const next = !AppState.bgm;
+      if (next && AppState.audioMuted) {
+        setState('audioMuted', false);
+      }
+      setState('bgm', next);
+      Bus.emit('toast:show', {
+        zh: next ? '冬日背景音乐已响起 · Jingle Bell Rock' : '背景音乐已暂停',
+        en: next ? 'WINTER BGM · PLAYING' : 'WINTER BGM · PAUSED'
+      });
+    });
   }
 
   /**
@@ -16165,6 +16263,7 @@ class UIController {
       'crystalDome',
       'breeze',
       'musicBox',
+      'bgm',
       'audioMuted',
       'hearthActive',
       'firstPerson',
@@ -16306,6 +16405,15 @@ class UIController {
 
       case 'breeze': {
         this.els.btnToggleBreeze?.classList.toggle('is-active', AppState.breeze);
+        break;
+      }
+
+      case 'bgm': {
+        this.els.btnToggleBgm?.classList.toggle('is-selected', AppState.bgm);
+        if (this.els.bgmStateTag) {
+          this.els.bgmStateTag.textContent = AppState.bgm ? 'ON' : 'OFF';
+          this.els.bgmStateTag.className = AppState.bgm ? 'mf-tag mf-tag-navy' : 'mf-tag';
+        }
         break;
       }
 

@@ -1790,12 +1790,43 @@ class AudioSynth {
     // 冬日背景音乐（Jingle Bell Rock）循环播放通道
     this.bgmEnabled = Boolean(AppState.bgm);
     this.bgmEl = null;
-    this.bgmBus = null;
-    this.bgmSourceNode = null;
+    this._bgmRetryBound = false;
 
     this._bindStateEvents();
     this._bindFirstGestureUnlock();
     this._prefetchVoiceAsset();
+
+    // 页面空闲即开始预下载 4MB 背景音乐，首次点击时无需等待
+    if (this.bgmEnabled) {
+      const el = this._ensureBgmElement();
+      if (el) {
+        el.preload = 'auto';
+        try { el.load(); } catch (err) { /* 忽略静默预载失败 */ }
+        this.setBgm(true);
+      }
+    }
+  }
+
+  /**
+   * 懒创建背景音乐音频元素（只创建一次，复用于开启/关闭/预载）
+   * @returns {HTMLAudioElement|null}
+   */
+  _ensureBgmElement() {
+    if (this.bgmEl) return this.bgmEl;
+    if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+    const el = new Audio('./assets/audio/bgm-winter.mp3');
+    el.loop = true;
+    el.preload = 'auto';
+    el.volume = 0.42;
+    el.setAttribute('playsinline', 'true');
+    // 播放状态镜像到 <html data-bgm>，便于排查“为什么没声音”
+    const mark = (v) => { document.documentElement.dataset.bgm = v; };
+    el.addEventListener('playing', () => mark('playing'));
+    el.addEventListener('pause', () => mark('paused'));
+    el.addEventListener('waiting', () => mark('waiting'));
+    el.addEventListener('error', () => mark('error:' + (el.error ? el.error.code : '?')));
+    this.bgmEl = el;
+    return el;
   }
 
   /**
@@ -1814,6 +1845,10 @@ class AudioSynth {
         }
         if (!value && this.bgmEnabled) {
           this.setBgm(true);
+        }
+        if (this.bgmEl) {
+          this.bgmEl.muted = Boolean(value);
+          if (value && typeof this.bgmEl.pause === 'function') this.bgmEl.pause();
         }
       }
     });
@@ -2005,61 +2040,35 @@ class AudioSynth {
   }
 
   /**
-   * 开启 / 关闭冬日背景音乐（Jingle Bell Rock 循环），音频经主母线统一受静音开关控制
+   * 开启 / 关闭冬日背景音乐（Jingle Bell Rock 循环）
+   * 走 HTMLAudioElement 直连播放，不依赖 AudioContext 是否已解锁，移动端更稳
    * @param {boolean} enabled 是否播放背景音乐
    */
   setBgm(enabled) {
     this.bgmEnabled = Boolean(enabled);
-    const ctx = this._ensureContext();
-    if (!ctx) return;
+    const el = this._ensureBgmElement();
+    if (!el) return;
 
-    // 首次调用时懒创建音频元素与专属增益通道（约 -6dB，垫在音效之下不抢戏）
-    if (!this.bgmEl) {
-      if (typeof window === 'undefined' || typeof Audio === 'undefined') return;
-      const el = new Audio('./assets/audio/bgm-winter.mp3');
-      el.loop = true;
-      el.preload = 'auto';
-      el.crossOrigin = 'anonymous';
-
-      const bus = ctx.createGain();
-      bus.gain.setValueAtTime(0, ctx.currentTime);
-      bus.connect(this.masterGain);
-
-      let sourceNode = null;
-      try {
-        sourceNode = ctx.createMediaElementSource(el);
-        sourceNode.connect(bus);
-      } catch (err) {
-        // 退化为元素直出（此时仍可播放，只是不受主音量渐变控制）
-        sourceNode = null;
-      }
-
-      this.bgmEl = el;
-      this.bgmBus = bus;
-      this.bgmSourceNode = sourceNode;
-    }
-
-    const now = ctx.currentTime;
     if (this.bgmEnabled) {
-      this.bgmEl.muted = false;
-      const playPromise = this.bgmEl.play();
+      el.muted = Boolean(AppState.audioMuted);
+      const playPromise = el.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // 浏览器自动播放策略拦截时静默忽略，等下一次用户交互再试
+          // 自动播放被拦截：挂一次性手势监听，等用户下一次触摸再试
+          if (this._bgmRetryBound) return;
+          this._bgmRetryBound = true;
+          const retry = () => {
+            this._bgmRetryBound = false;
+            if (this.bgmEnabled && this.bgmEl && this.bgmEl.paused && !AppState.audioMuted) {
+              this.bgmEl.play().catch(() => {});
+            }
+          };
+          window.addEventListener('pointerdown', retry, { once: true });
+          window.addEventListener('keydown', retry, { once: true });
         });
       }
-      if (this.bgmBus) {
-        this.bgmBus.gain.cancelScheduledValues(now);
-        this.bgmBus.gain.setTargetAtTime(0.52, now, 0.35);
-      }
     } else {
-      if (this.bgmBus) {
-        this.bgmBus.gain.cancelScheduledValues(now);
-        this.bgmBus.gain.setTargetAtTime(0, now, 0.2);
-      }
-      if (this.bgmEl && typeof this.bgmEl.pause === 'function') {
-        this.bgmEl.pause();
-      }
+      if (typeof el.pause === 'function') el.pause();
     }
   }
 
@@ -16736,6 +16745,8 @@ class UIController {
 function bootstrap() {
   // 1. 初始化空间合成音效与八音盒引擎
   const audio = new AudioSynth();
+  // 调试挂载：控制台可查背景音乐播放状态
+  if (typeof window !== 'undefined') window.__mochiAudio = audio;
 
   // 2. 初始化双层高分屏 3D 软体渲染舞台
   const stageCanvas = document.getElementById('stageCanvas');
